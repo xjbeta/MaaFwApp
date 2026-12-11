@@ -12,7 +12,7 @@ import com.aliothmoon.maafw.maa.MaaGlobalOption
 import com.aliothmoon.maafw.maa.MaaLoggingLevel
 import com.aliothmoon.maafw.maa.MaaStatus
 import com.aliothmoon.maafw.remote.internal.PrimaryDisplayManager
-import com.aliothmoon.maafw.remote.internal.VirtualDisplayManager
+import com.aliothmoon.maafw.remote.vdm.VdmDisplayManager
 import com.aliothmoon.maafw.runner.AgentPayload
 import com.aliothmoon.maafw.runner.PrepareFailureCode
 import com.aliothmoon.maafw.runner.RunOutcome
@@ -373,7 +373,7 @@ class MaaRunner(
                     PrimaryDisplayManager.DISPLAY_ID
                 }
 
-            else -> VirtualDisplayManager.getDisplayId().takeIf {
+            else -> VdmDisplayManager.getDisplayId().takeIf {
                 it != DefaultDisplayConfig.DISPLAY_NONE
             } ?: return PrepareFailure.of(PrepareFailureCode.DISPLAY_NOT_STARTED, "virtual display not started")
         }
@@ -644,7 +644,7 @@ class MaaRunner(
                 ?: (DefaultDisplayConfig.WIDTH to DefaultDisplayConfig.HEIGHT)
 
             else -> {
-                val vd = VirtualDisplayManager.getConfig()
+                val vd = VdmDisplayManager.getConfig()
                 (payload.screenWidth.takeIf { it > 0 } ?: vd.width) to
                     (payload.screenHeight.takeIf { it > 0 } ?: vd.height)
             }

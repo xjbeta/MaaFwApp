@@ -32,9 +32,9 @@ import com.aliothmoon.maafw.remote.internal.PathDiagnosis
 import com.aliothmoon.maafw.remote.internal.ProcessExitQuery
 import com.aliothmoon.maafw.remote.internal.SystemLogDump
 import com.aliothmoon.maafw.remote.internal.ThreadDump
-import com.aliothmoon.maafw.remote.internal.VirtualDisplayManager
 import com.aliothmoon.maafw.remote.internal.WakeUnlockController
 import com.aliothmoon.maafw.remote.internal.XmsfFirewall
+import com.aliothmoon.maafw.remote.vdm.VdmDisplayManager
 import com.aliothmoon.maafw.root.ProcessExit
 import com.aliothmoon.maafw.third.FakeContext
 import com.aliothmoon.maafw.third.Ln
@@ -124,7 +124,7 @@ class RemoteServiceImpl : RemoteService.Stub() {
     override fun watchdogState(): Int {
         val state = AppWatchdog.state.value
         if (state != AppWatchdog.STATE_IDLE) return state
-        val displayId = VirtualDisplayManager.getDisplayId()
+        val displayId = VdmDisplayManager.getDisplayId()
         if (displayId == DefaultDisplayConfig.DISPLAY_NONE) return state
         val target = AppWatchdog.targetPackage
         val onDisplay = if (target != null) {
@@ -179,7 +179,7 @@ class RemoteServiceImpl : RemoteService.Stub() {
             Ln.i("$TAG: stopTargetApp skipped, watchdog never acquired a target")
             return false
         }
-        return ActivityUtils.forceStop(target, VirtualDisplayManager.getDisplayId()).also { stopped ->
+        return ActivityUtils.forceStop(target, VdmDisplayManager.getDisplayId()).also { stopped ->
             if (stopped) Ln.i("$TAG: force-stopped $target")
         }
     }
@@ -247,7 +247,7 @@ class RemoteServiceImpl : RemoteService.Stub() {
     override fun getProcessExitRecords(packageName: String?, sinceMs: Long, maxNum: Int): String =
         ProcessExitQuery.query(packageName, sinceMs, maxNum).toWireJson()
 
-    override fun getVirtualDisplayFlagTier(): Int = VirtualDisplayManager.getFlagTier()
+    override fun getVirtualDisplayFlagTier(): Int = VdmDisplayManager.getFlagTier()
 
     override fun dumpSystemLog(sinceMs: Long, untilMs: Long, pid: Int, processPrefix: String?): String =
         SystemLogDump.dump(sinceMs, untilMs, pid, processPrefix.orEmpty())
@@ -290,7 +290,7 @@ class RemoteServiceImpl : RemoteService.Stub() {
     }
 
     override fun setVirtualDisplayResolution(width: Int, height: Int, dpi: Int) = synchronized(DisplayLifecycle.lock) {
-        VirtualDisplayManager.setResolution(width, height, dpi)
+        VdmDisplayManager.setResolution(width, height, dpi)
         syncUserActivityKeepAlive()
     }
 
@@ -303,22 +303,22 @@ class RemoteServiceImpl : RemoteService.Stub() {
     }
 
     private fun startBackgroundDisplay(): Int {
-        val reused = VirtualDisplayManager.getDisplayId()
+        val reused = VdmDisplayManager.getDisplayId()
         if (reused != DefaultDisplayConfig.DISPLAY_NONE && !PowerController.ensureDisplayAwake(reused)) {
             Ln.w("$TAG: display $reused asleep, recreating")
             stopBackgroundDisplay()
         }
-        return VirtualDisplayManager.start().also { syncUserActivityKeepAlive() }
+        return VdmDisplayManager.start().also { syncUserActivityKeepAlive() }
     }
 
     private fun stopBackgroundDisplay() {
         GameFpsMonitor.stop()
         StaleFrameGuard.stop()
-        VirtualDisplayManager.stop()
+        VdmDisplayManager.stop()
         syncUserActivityKeepAlive()
     }
 
-    private fun backgroundDisplayId(): Int? = VirtualDisplayManager.getDisplayId().takeIf {
+    private fun backgroundDisplayId(): Int? = VdmDisplayManager.getDisplayId().takeIf {
         virtualDisplayMode.get() == DisplayMode.BACKGROUND && it != DefaultDisplayConfig.DISPLAY_NONE
     }
 
@@ -350,7 +350,7 @@ class RemoteServiceImpl : RemoteService.Stub() {
 
     /** 没有虚拟屏时返回 true：调用方据此判断「是否需要拉回」，无屏可拉即无需处理 */
     override fun isAppOnVirtualDisplay(packageName: String): Boolean {
-        val displayId = VirtualDisplayManager.getDisplayId()
+        val displayId = VdmDisplayManager.getDisplayId()
         if (displayId == DefaultDisplayConfig.DISPLAY_NONE) return true
         return ActivityUtils.isAppOnDisplay(packageName, displayId).also { onDisplay ->
             if (onDisplay) GameFpsMonitor.ensureStarted(packageName)
@@ -358,7 +358,7 @@ class RemoteServiceImpl : RemoteService.Stub() {
     }
 
     override fun moveAppToVirtualDisplay(packageName: String): Boolean {
-        val displayId = VirtualDisplayManager.getDisplayId()
+        val displayId = VdmDisplayManager.getDisplayId()
         if (displayId == DefaultDisplayConfig.DISPLAY_NONE) {
             Ln.w("$TAG: moveAppToVirtualDisplay: no active virtual display")
             return false
@@ -431,7 +431,7 @@ class RemoteServiceImpl : RemoteService.Stub() {
 
     private inline fun withVirtualDisplay(action: (Int) -> Unit) {
         if (virtualDisplayMode.get() == DisplayMode.PRIMARY) return
-        val displayId = VirtualDisplayManager.getDisplayId()
+        val displayId = VdmDisplayManager.getDisplayId()
         if (displayId != DefaultDisplayConfig.DISPLAY_NONE) action(displayId)
     }
 
@@ -583,7 +583,7 @@ class RemoteServiceImpl : RemoteService.Stub() {
         // 排在拆屏之前：拆屏要排在卡住的显示调用后面等锁，被退出期限掐掉时断网规则还留在 netd 里，得等下次拉起才放开
         step("xmsf") { XmsfFirewall.restoreIfNeeded() }
         step("primary display") { PrimaryDisplayManager.stop() }
-        step("virtual display") { VirtualDisplayManager.stop() }
+        step("virtual display") { VdmDisplayManager.stop() }
         step("preview") { shutdownPreview() }
     }
 

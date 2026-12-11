@@ -3,8 +3,8 @@
 MaaFramework 的 Android GUI
 
 [![License](https://img.shields.io/github/license/Aliothmoon/MaaFwApp?style=flat-square&color=4a90d9)](./LICENSE)
-[![Platform](https://img.shields.io/badge/Platform-Android%209%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Aliothmoon/MaaFwApp)
-[![API](https://img.shields.io/badge/minSdk-28-green?style=flat-square)](https://developer.android.com/google/play/requirements/target-sdk)
+[![Platform](https://img.shields.io/badge/Platform-Android%2014%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/Aliothmoon/MaaFwApp)
+[![API](https://img.shields.io/badge/minSdk-34-green?style=flat-square)](https://developer.android.com/google/play/requirements/target-sdk)
 [![Commit Activity](https://img.shields.io/github/commit-activity/m/Aliothmoon/MaaFwApp?style=flat-square&color=00d4aa)](https://github.com/Aliothmoon/MaaFwApp/commits)
 [![Stars](https://img.shields.io/github/stars/Aliothmoon/MaaFwApp?style=flat-square&color=ffca28)](https://github.com/Aliothmoon/MaaFwApp/stargazers)
 
@@ -43,7 +43,7 @@ MaaFwApp 本身不包含具体业务资源。Android 上要把资源在**构建�
 
 | 项目 | 要求 |
 |:---|:---|
-| 系统 | Android 9（API 28）及以上 |
+| 系统 | Android 14（API 34）及以上 |
 | 提权 | [Shizuku](https://shizuku.rikka.app/) 或 root，二选一，可在应用内切换 |
 | 资源 | 一份符合 Project Interface V2 的资源项目（已打进当前 APK） |
 
