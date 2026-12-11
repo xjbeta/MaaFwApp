@@ -6,6 +6,7 @@ import com.aliothmoon.maafw.bridge.NativeBridgeLib
 import com.aliothmoon.maafw.constant.DefaultDisplayConfig
 import com.aliothmoon.maafw.remote.internal.ActivityUtils.DisplayOccupancy
 import com.aliothmoon.maafw.remote.internal.StaleFrameDetector.Observation
+import com.aliothmoon.maafw.remote.vdm.VdmDisplayManager
 import com.aliothmoon.maafw.third.Ln
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -56,7 +57,7 @@ object StaleFrameGuard {
     }
 
     private fun tick(detector: StaleFrameDetector) {
-        val displayId = VirtualDisplayManager.getDisplayId()
+        val displayId = VdmDisplayManager.getDisplayId()
         if (displayId == DefaultDisplayConfig.DISPLAY_NONE) return
         // 还在出帧就不会去查：游戏运行期间这里不发任何 binder 调用
         val frameCount = NativeBridgeLib.getFrameCount()
@@ -86,7 +87,7 @@ object StaleFrameGuard {
 
     /** 一轮开始时屏上已经空着就直接换：上一轮收尾后退出的应用，轮询要 1.5s 才认得出来 */
     fun blankIfVacant() {
-        val displayId = VirtualDisplayManager.getDisplayId()
+        val displayId = VdmDisplayManager.getDisplayId()
         if (displayId == DefaultDisplayConfig.DISPLAY_NONE) return
         val frameCount = NativeBridgeLib.getFrameCount()
         if (ActivityUtils.probeDisplay(displayId) != DisplayOccupancy.Empty) return
@@ -101,7 +102,7 @@ object StaleFrameGuard {
      */
     fun blankAfterKill(displayId: Int, killedPackage: String) {
         if (displayId == DefaultDisplayConfig.DISPLAY_NONE) return
-        if (displayId != VirtualDisplayManager.getDisplayId()) return
+        if (displayId != VdmDisplayManager.getDisplayId()) return
         val startedMs = SystemClock.elapsedRealtime()
         val settledCount = awaitFramesSettled(startedMs) ?: return
         val occupancy = ActivityUtils.probeDisplay(displayId)

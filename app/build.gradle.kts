@@ -12,6 +12,8 @@ android {
     namespace = "com.aliothmoon.maafw"
 
     defaultConfig {
+        // VDM 后台虚拟屏要求 Android 14；按设计不再为低版本保留旧 DisplayManager 路径。
+        minSdk = 34
         externalNativeBuild {
             cmake {
                 arguments += "-DANDROID_STL=c++_shared"
