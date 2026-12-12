@@ -248,8 +248,12 @@ public final class InputControlUtils {
         return apply(TouchPointerSequence.Kind.Move, x, y, contact, displayId) == TouchResult.DELIVERED;
     }
 
+    public static TouchResult upResult(int x, int y, int contact, int displayId) {
+        return apply(TouchPointerSequence.Kind.Up, x, y, contact, displayId);
+    }
+
     public static boolean up(int x, int y, int contact, int displayId) {
-        return apply(TouchPointerSequence.Kind.Up, x, y, contact, displayId) == TouchResult.DELIVERED;
+        return upResult(x, y, contact, displayId) == TouchResult.DELIVERED;
     }
 
     public static boolean keyDown(int keyCode, int displayId) {

@@ -113,6 +113,7 @@ public final class DriverClass {
      */
     public static boolean touchDown(int x, int y, int contact, int displayId) {
         InputControlUtils.TouchResult result = InputControlUtils.down(x, y, contact, displayId);
+        TouchTrace.down(x, y, contact, displayId, result);
         if (result == InputControlUtils.TouchResult.DELIVERED) {
             downAt.put(contact, SystemClock.uptimeMillis());
             moved.remove(contact);
@@ -133,11 +134,14 @@ public final class DriverClass {
     public static boolean touchUp(int x, int y, int contact, int displayId) {
         Long down = downAt.remove(contact);
         boolean swipe = moved.remove(contact) != null;
+        long held = 0L;
+        float fps = GameFpsMonitor.currentFps();
+        long minHold = 0L;
+        long pad = 0L;
         if (down != null) {
-            long held = SystemClock.uptimeMillis() - down;
-            float fps = GameFpsMonitor.currentFps();
-            long minHold = TapHoldPolicy.minHoldMs(fps);
-            long pad = TapHoldPolicy.padMs(held, fps);
+            held = SystemClock.uptimeMillis() - down;
+            minHold = TapHoldPolicy.minHoldMs(fps);
+            pad = TapHoldPolicy.padMs(held, fps);
             if (pad > 0) {
                 SystemClock.sleep(pad);
             }
@@ -145,7 +149,9 @@ public final class DriverClass {
                     ": touchUp %s contact=%d at=(%d,%d) held=%dms fps=%.1f minHold=%dms pad=%dms display=%d",
                     swipe ? "swipe" : "tap", contact, x, y, held, fps, minHold, pad, displayId));
         }
-        return InputControlUtils.up(x, y, contact, displayId);
+        InputControlUtils.TouchResult result = InputControlUtils.upResult(x, y, contact, displayId);
+        TouchTrace.up(x, y, contact, displayId, swipe, held, fps, minHold, pad, result);
+        return result == InputControlUtils.TouchResult.DELIVERED;
     }
 
     public static boolean keyDown(int keyCode, int displayId) {
