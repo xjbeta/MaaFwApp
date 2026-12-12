@@ -101,6 +101,7 @@ object PowerController {
         synchronized(keepAliveLock) {
             val prev = keepAliveDisplayId
             keepAliveDisplayId = displayId
+            PrimaryScreenAntiDim.start(displayId)
             if (keepAliveThread != null) {
                 if (prev != displayId && prev != DefaultDisplayConfig.DISPLAY_NONE) {
                     Ln.i("$TAG: userActivity keep-alive switched displayId=$prev -> $displayId")
@@ -117,7 +118,10 @@ object PowerController {
     }
 
     fun stopUserActivityKeepAlive() {
-        synchronized(keepAliveLock) { keepAliveDisplayId = DefaultDisplayConfig.DISPLAY_NONE }
+        synchronized(keepAliveLock) {
+            keepAliveDisplayId = DefaultDisplayConfig.DISPLAY_NONE
+            PrimaryScreenAntiDim.stop()
+        }
     }
 
     // 退出与清零 keepAliveThread 同锁，防停后立刻重启撞上线程收尾
