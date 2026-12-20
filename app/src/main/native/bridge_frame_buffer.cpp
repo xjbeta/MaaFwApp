@@ -1,5 +1,7 @@
 #include "bridge_frame_buffer.h"
 
+#include "bridge_capture.h"
+
 #include <android/bitmap.h>
 
 #include <atomic>
@@ -22,11 +24,14 @@ static std::atomic<int> g_buffer_states[FRAME_BUFFER_COUNT] = {
 };
 static std::atomic<int> g_reader_counts[FRAME_BUFFER_COUNT] = {0, 0, 0};
 static std::atomic<FrameBuffer *> g_read_buffer{nullptr};
+// 虚拟屏到达帧计数：每来一帧就 +1，供首帧等待、帧率估算与卡帧判断
 static std::atomic<int64_t> g_frame_count{0};
+// 已写入 BGR 帧缓冲的帧号（含黑帧），用于按需转换去重
+static std::atomic<int64_t> g_published_frame{0};
 static std::atomic<bool> g_frame_buffers_initialized{false};
 // ReleaseFrameBuffers 正在等的槽位，-1 为没在等
 static std::atomic<int> g_release_slot{-1};
-// 写者有两个：采集线程与 BlankFrame。CommitWriteBuffer 先放开状态再发布，两步之间
+// 写者有两个：按需转换与 BlankFrame。CommitWriteBuffer 先放开状态再发布，两步之间
 // 另一个写者能把这块刚写好的缓冲抢去改写，所以写者之间串行；读者不拿这把锁
 static std::mutex g_write_mutex;
 
@@ -238,6 +243,7 @@ void InitFrameBuffers(int width, int height) {
             }
             g_read_buffer.store(nullptr, std::memory_order_release);
             g_frame_count.store(0, std::memory_order_release);
+            g_published_frame.store(0, std::memory_order_release);
             return;
         }
 
@@ -255,6 +261,7 @@ void InitFrameBuffers(int width, int height) {
     FillBlankFrame(&seed);
     g_read_buffer.store(&seed, std::memory_order_release);
     g_frame_count.store(0, std::memory_order_release);
+    g_published_frame.store(0, std::memory_order_release);
     g_frame_buffers_initialized.store(true, std::memory_order_release);
     LOGI("InitFrameBuffers: Success %dx%d, seeded a blank frame", width, height);
 }
@@ -278,6 +285,7 @@ void ReleaseFrameBuffers() {
 
     g_read_buffer.store(nullptr, std::memory_order_release);
     g_frame_count.store(0, std::memory_order_release);
+    g_published_frame.store(0, std::memory_order_release);
 }
 
 std::string DescribeFrameBufferRelease() {
@@ -292,12 +300,26 @@ std::string DescribeFrameBufferRelease() {
     return buf;
 }
 
-bool WriteHardwareBufferToFrame(AHardwareBuffer *buffer) {
-    if (!buffer || !g_frame_buffers_initialized.load(std::memory_order_acquire)) {
+void PublishArrivedFrame(int64_t frameId) {
+    if (frameId <= 0) {
+        return;
+    }
+    g_frame_count.store(frameId, std::memory_order_release);
+}
+
+bool WriteHardwareBufferToFrame(AHardwareBuffer *buffer, int64_t frameId) {
+    if (!buffer || frameId <= 0 || !g_frame_buffers_initialized.load(std::memory_order_acquire)) {
         return false;
     }
 
     std::lock_guard<std::mutex> lock(g_write_mutex);
+    if (!g_frame_buffers_initialized.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (g_published_frame.load(std::memory_order_acquire) >= frameId) {
+        return true;
+    }
+
     FrameBuffer *target = AcquireWriteBufferPatiently();
     if (!target) {
         return false;
@@ -316,8 +338,12 @@ bool WriteHardwareBufferToFrame(AHardwareBuffer *buffer) {
                        target->height, static_cast<int>(desc.stride) * 4);
     AHardwareBuffer_unlock(buffer, nullptr);
 
-    target->frame_count = g_frame_count.fetch_add(1, std::memory_order_acq_rel) + 1;
-    return CommitWriteBuffer(target);
+    target->frame_count = frameId;
+    if (!CommitWriteBuffer(target)) {
+        return false;
+    }
+    g_published_frame.store(frameId, std::memory_order_release);
+    return true;
 }
 
 int64_t GetFrameCount() {
@@ -325,24 +351,34 @@ int64_t GetFrameCount() {
 }
 
 bool BlankFrame(int64_t expectedFrameCount) {
-    if (!g_frame_buffers_initialized.load(std::memory_order_acquire)) {
+    if (expectedFrameCount <= 0 ||
+        !g_frame_buffers_initialized.load(std::memory_order_acquire)) {
         return false;
     }
 
     std::lock_guard<std::mutex> lock(g_write_mutex);
+    if (!g_frame_buffers_initialized.load(std::memory_order_acquire)) {
+        return false;
+    }
     // 调用方下结论之后来过真帧：那一帧才是屏上现在的样子，盖成黑帧它又不再重绘就一直黑下去
-    if (g_frame_count.load(std::memory_order_acquire) != expectedFrameCount) {
+    if (g_frame_count.load(std::memory_order_acquire) != expectedFrameCount ||
+        g_published_frame.load(std::memory_order_acquire) > expectedFrameCount) {
         return false;
     }
 
     const FrameBuffer *current = LockCurrentFrame();
-    if (!current) {
-        return false;
-    }
-    const bool alreadyBlank = current->frame_count == BLANK_FRAME_COUNT;
-    UnlockFrame(current);
-    if (alreadyBlank) {
-        return false;
+    if (current) {
+        const bool alreadyBlank = current->frame_count == BLANK_FRAME_COUNT;
+        UnlockFrame(current);
+        if (alreadyBlank) {
+            // 懒转换下帧缓冲可能还停在初始黑帧，但最新已到达帧还没转换：
+            // 把黑帧标记推到该帧，JNI 随后会丢弃待转换图并清黑预览
+            if (g_published_frame.load(std::memory_order_acquire) >= expectedFrameCount) {
+                return false;
+            }
+            g_published_frame.store(expectedFrameCount, std::memory_order_release);
+            return true;
+        }
     }
 
     FrameBuffer *blank = AcquireWriteBufferPatiently();
@@ -351,10 +387,15 @@ bool BlankFrame(int64_t expectedFrameCount) {
     }
     // 不动 g_frame_count：awaitFirstFrame 与帧率估算都拿它当「来过真帧」
     FillBlankFrame(blank);
-    return CommitWriteBuffer(blank);
+    if (!CommitWriteBuffer(blank)) {
+        return false;
+    }
+    g_published_frame.store(expectedFrameCount, std::memory_order_release);
+    return true;
 }
 
 BRIDGE_API FrameInfo GetLockedPixels() {
+    EnsureLatestFrameConverted();
     FrameInfo result = {0};
     const FrameBuffer *frame = LockCurrentFrame();
     if (!frame) {

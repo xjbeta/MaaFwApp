@@ -11,12 +11,17 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <thread>
+#include <utility>
 
 struct NativeCapturer {
     AImageReader *reader = nullptr;
     ANativeWindow *window = nullptr;
     AImageReader_ImageListener listener{};
+    std::atomic<bool> closing{false};
+    std::atomic<int> callbacksInFlight{0};
+    std::shared_ptr<std::atomic<int>> liveImages = std::make_shared<std::atomic<int>>(0);
     int width = 0;
     int height = 0;
 };
@@ -42,13 +47,18 @@ static constexpr const char *kReleaseStageNames[] = {
 static std::atomic<int> g_release_stage{RELEASE_IDLE};
 static std::atomic<int64_t> g_release_stage_since_ms{0};
 
+// 一帧预览正常几毫秒画完；等不到多半卡在 swap 上，再等下去会拖到 app 侧判卡重启
+static constexpr int kPreviewDrainTimeoutMs = 500;
+// 预览已排空后，等仍在进行的按需转换/取图放掉 AImage，再删 reader
+static constexpr int64_t kLiveImageWaitTimeoutMs = 1000;
+
 // AImageReader_delete 持 reader 锁等回调线程退出，回调里 acquire 也要这把锁
 // 关闭前须让进行中的回调放完，之后到来的回调不再碰 reader
 static std::atomic<bool> g_closing{false};
-static std::atomic<int> g_callbacks_in_flight{0};
-
-// 一帧预览正常几毫秒画完；等不到多半卡在 swap 上，再等下去会拖到 app 侧判卡重启
-static constexpr int kPreviewDrainTimeoutMs = 500;
+static std::atomic<int64_t> g_arrived_seq{0};
+static std::mutex g_latest_mutex;
+static ImagePtr g_latest_image;
+static int64_t g_latest_frame_id = 0;
 
 static int64_t NowMs() {
     using namespace std::chrono;
@@ -60,35 +70,94 @@ static void EnterReleaseStage(ReleaseStage stage) {
     g_release_stage.store(stage, std::memory_order_release);
 }
 
-static void ConsumeLatestImage(AImageReader *reader) {
-    AImage *image = nullptr;
-    if (AImageReader_acquireLatestImage(reader, &image) != AMEDIA_OK || !image) {
+static void SetLatestImage(ImagePtr image, int64_t frameId) {
+    ImagePtr stale;
+    {
+        std::lock_guard<std::mutex> lock(g_latest_mutex);
+        stale = std::move(g_latest_image);
+        g_latest_image = std::move(image);
+        g_latest_frame_id = frameId;
+    }
+}
+
+static bool WaitUntilZero(const std::atomic<int> &counter, int64_t timeoutMs = -1) {
+    const int64_t startMs = timeoutMs >= 0 ? NowMs() : 0;
+    while (counter.load(std::memory_order_seq_cst) != 0) {
+        if (timeoutMs >= 0 && (NowMs() - startMs) >= timeoutMs) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+static void ConsumeLatestImage(NativeCapturer *capturer, AImageReader *reader) {
+    AImage *rawImage = nullptr;
+    if (AImageReader_acquireLatestImage(reader, &rawImage) != AMEDIA_OK || !rawImage) {
         return;
     }
 
+    auto live = capturer->liveImages;
+    live->fetch_add(1, std::memory_order_acq_rel);
+    ImagePtr image(rawImage, [live = std::move(live)](AImage *img) {
+        if (img) {
+            AImage_delete(img);
+        }
+        live->fetch_sub(1, std::memory_order_acq_rel);
+    });
+
+    const int64_t frameId = g_arrived_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+    // 先暂存再公开帧号：消费端看到新 frame_count 时 g_latest_image 必然已就位
+    SetLatestImage(image, frameId);
+    PublishArrivedFrame(frameId);
+    DispatchPreview(image);
+}
+
+bool EnsureLatestFrameConverted() {
+    if (g_closing.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    ImagePtr image;
+    int64_t frameId = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_latest_mutex);
+        image = g_latest_image;
+        frameId = g_latest_frame_id;
+    }
+    if (!image || frameId <= 0) {
+        return false;
+    }
+
     AHardwareBuffer *hb = nullptr;
-    if (AImage_getHardwareBuffer(image, &hb) == AMEDIA_OK && hb) {
-        WriteHardwareBufferToFrame(hb);
+    if (AImage_getHardwareBuffer(image.get(), &hb) != AMEDIA_OK || !hb) {
+        return false;
     }
+    return WriteHardwareBufferToFrame(hb, frameId);
+}
 
-    bool handedOver = false;
-    if (IsPreviewEnabled()) {
-        handedOver = DispatchPreview(image);
-    }
-
-    if (!handedOver) {
-        AImage_delete(image);
+void DiscardPendingCaptureFrame(int64_t expectedFrameCount) {
+    ImagePtr stale;
+    {
+        std::lock_guard<std::mutex> lock(g_latest_mutex);
+        if (g_latest_frame_id <= expectedFrameCount) {
+            stale = std::move(g_latest_image);
+            g_latest_frame_id = 0;
+        }
     }
 }
 
 static void onImageAvailable(void *context, AImageReader *reader) {
-    (void) context;
-    // 先登记再看标志，与 Release 的先置标志再等归零配对
-    g_callbacks_in_flight.fetch_add(1);
-    if (!g_closing.load()) {
-        ConsumeLatestImage(reader);
+    auto *capturer = static_cast<NativeCapturer *>(context);
+    if (!capturer) {
+        return;
     }
-    g_callbacks_in_flight.fetch_sub(1);
+    // 先登记再看标志，与 Release 的先置标志再等归零配对
+    capturer->callbacksInFlight.fetch_add(1, std::memory_order_acq_rel);
+    if (!capturer->closing.load(std::memory_order_acquire)) {
+        ConsumeLatestImage(capturer, reader);
+    }
+    capturer->callbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 jobject SetupNativeCapturer(JNIEnv *env, int width, int height) {
@@ -99,6 +168,7 @@ jobject SetupNativeCapturer(JNIEnv *env, int width, int height) {
     g_capturer->width = width;
     g_capturer->height = height;
 
+    g_arrived_seq.store(0, std::memory_order_release);
     media_status_t status = AImageReader_newWithUsage(
             width, height, AIMAGE_FORMAT_RGBA_8888,
             AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 5,
@@ -111,7 +181,7 @@ jobject SetupNativeCapturer(JNIEnv *env, int width, int height) {
         return nullptr;
     }
 
-    g_closing.store(false);
+    g_closing.store(false, std::memory_order_release);
     g_capturer->listener.context = g_capturer;
     g_capturer->listener.onImageAvailable = onImageAvailable;
     status = AImageReader_setImageListener(g_capturer->reader, &g_capturer->listener);
@@ -141,29 +211,42 @@ jobject SetupNativeCapturer(JNIEnv *env, int width, int height) {
 
 void ReleaseNativeCapturer() {
     if (g_capturer && g_capturer->reader) {
-        g_closing.store(true);
+        g_closing.store(true, std::memory_order_release);
+        g_capturer->closing.store(true, std::memory_order_release);
         EnterReleaseStage(RELEASE_DETACH_LISTENER);
         AImageReader_setImageListener(g_capturer->reader, nullptr);
         EnterReleaseStage(RELEASE_WAIT_CALLBACK);
-        while (g_callbacks_in_flight.load() != 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
+        WaitUntilZero(g_capturer->callbacksInFlight);
     }
 
-    // 回调已放完，不会再往队里塞图
+    // 回调已放完，不会再往队里塞图；先放掉最新一张的持有权
+    SetLatestImage(nullptr, 0);
+
     EnterReleaseStage(RELEASE_DRAIN_PREVIEW);
     const bool previewIdle = DrainPreviewQueue(kPreviewDrainTimeoutMs);
 
+    bool imagesDrained = previewIdle;
+    if (previewIdle && g_capturer && g_capturer->liveImages) {
+        imagesDrained = WaitUntilZero(*g_capturer->liveImages, kLiveImageWaitTimeoutMs);
+        if (!imagesDrained) {
+            LOGW("ReleaseNativeCapturer: %d AImage(s) still live after %lldms, leaking reader/capturer",
+                 g_capturer->liveImages->load(std::memory_order_acquire),
+                 static_cast<long long>(kLiveImageWaitTimeoutMs));
+        }
+    }
+
     if (g_capturer) {
-        if (g_capturer->reader && previewIdle) {
-            EnterReleaseStage(RELEASE_DELETE_READER);
-            AImageReader_delete(g_capturer->reader);
+        if (imagesDrained) {
+            if (g_capturer->reader) {
+                EnterReleaseStage(RELEASE_DELETE_READER);
+                AImageReader_delete(g_capturer->reader);
+            }
+            delete g_capturer;
         } else if (g_capturer->reader) {
-            // 渲染线程卡在 swap 上还攥着这个 reader 的图：删了它回头 AImage_delete 就是 UAF，宁可漏到进程退出
-            LOGE("ReleaseNativeCapturer: preview still rendering after %dms, leaking the reader", kPreviewDrainTimeoutMs);
+            // 预览/取图还攥着这个 reader 的图：删了它回头 AImage_delete 就是 UAF，宁可漏到进程退出
+            LOGE("ReleaseNativeCapturer: preview or frame still live, leaking the reader");
         }
 
-        delete g_capturer;
         g_capturer = nullptr;
         LOGI("NativeCapturer released");
     }

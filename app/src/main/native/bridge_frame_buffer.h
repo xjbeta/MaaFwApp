@@ -26,7 +26,8 @@ typedef struct {
 void InitFrameBuffers(int width, int height);
 void ReleaseFrameBuffers();
 std::string DescribeFrameBufferRelease();
-bool WriteHardwareBufferToFrame(AHardwareBuffer *buffer);
+void PublishArrivedFrame(int64_t frameId);
+bool WriteHardwareBufferToFrame(AHardwareBuffer *buffer, int64_t frameId);
 jobject CreateFrameBufferBitmap(JNIEnv *env);
 int64_t GetFrameCount();
 
