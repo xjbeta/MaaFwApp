@@ -5,6 +5,7 @@
 #include "bridge_internal.h"
 
 void SetPreviewSurface(JNIEnv *env, jobject jSurface);
+void SetPreviewHighFrameRate(bool enabled);
 void ShutdownPreview(JNIEnv *env);
 void DispatchPreview(const ImagePtr &image);
 // 清掉排队的图并等渲染线程放下正在画的那张；超时返回 false，这时 reader 不能删

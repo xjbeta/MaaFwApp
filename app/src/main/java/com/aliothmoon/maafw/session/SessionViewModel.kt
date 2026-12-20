@@ -326,6 +326,11 @@ class SessionViewModel(
         }
     }
 
+    /** 全屏预览切 60fps；退出全屏 / 进入 PiP 时降回 30fps */
+    fun setPreviewHighFrameRate(enabled: Boolean) {
+        previewPort.setPreviewHighFrameRate(enabled)
+    }
+
     fun onIntent(intent: SessionIntent) {
         intents.trySend(intent)
     }

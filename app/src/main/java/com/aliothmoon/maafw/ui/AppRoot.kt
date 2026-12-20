@@ -249,6 +249,9 @@ fun AppRoot(
     // 预览面的所有权在这一层：全屏宿主必须在 Scaffold 之外才能盖住底部 tab 栏，
     // 而 movableContent 要求内嵌与全屏两处调用点同属一棵组合树
     var previewFullscreen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(previewFullscreen) {
+        viewModel.setPreviewHighFrameRate(previewFullscreen)
+    }
     var previewSurfaceReady by remember { mutableStateOf(false) }
     val previewContent = state.previewResolution?.let { resolution ->
         rememberMovablePreview(

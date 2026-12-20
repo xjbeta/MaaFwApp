@@ -1,6 +1,8 @@
 package com.aliothmoon.maafw.runner
 
+import android.view.MotionEvent
 import android.view.Surface
+import com.aliothmoon.maafw.ITouchEventCallback
 import com.aliothmoon.maafw.privileged.FakePrivilegedService
 import com.aliothmoon.maafw.privileged.FakePrivilegedServicePort
 import com.aliothmoon.maafw.privileged.PrivilegedServiceState
@@ -8,9 +10,11 @@ import io.mockk.mockk
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -18,9 +22,19 @@ class RemotePreviewPortTest {
 
     private class SurfaceRecordingService : FakePrivilegedService() {
         val surfaces = mutableListOf<Surface?>()
+        val highFrameRates = mutableListOf<Boolean>()
+        var touchCallback: ITouchEventCallback? = null
 
         override fun setMonitorSurface(surface: Surface?) {
             surfaces += surface
+        }
+
+        override fun setPreviewHighFrameRate(enabled: Boolean) {
+            highFrameRates += enabled
+        }
+
+        override fun setTouchCallback(callback: ITouchEventCallback?) {
+            touchCallback = callback
         }
     }
 
@@ -150,5 +164,53 @@ class RemotePreviewPortTest {
         assertEquals(listOf(null, first, null, second), old.surfaces)
         assertEquals(listOf(null, replacement), new.surfaces)
         assertEquals(1, port.surfaceEpoch.value)
+    }
+
+    @Test
+    fun `preview high frame rate follows fullscreen and is replayed on reconnect`() = runTest {
+        val first = SurfaceRecordingService()
+        val servicePort = FakePrivilegedServicePort(first)
+        val port = port(servicePort)
+        // 初始同步默认 30fps；随后切全屏 60fps，重复值不重复下发
+        assertEquals(listOf(false), first.highFrameRates)
+        port.setPreviewHighFrameRate(true)
+        port.setPreviewHighFrameRate(true)
+        assertEquals(listOf(false, true), first.highFrameRates)
+        port.setPreviewHighFrameRate(false)
+        assertEquals(listOf(false, true, false), first.highFrameRates)
+
+        port.setPreviewHighFrameRate(true)
+        val second = SurfaceRecordingService()
+        reconnect(servicePort, second)
+        assertEquals(listOf(true), second.highFrameRates)
+    }
+
+    @Test
+    fun `touch markers are coalesced into one emission and expire after ttl`() = runTest {
+        val service = SurfaceRecordingService()
+        val servicePort = FakePrivilegedServicePort(service)
+        val port = RemotePreviewPort(
+            backgroundScope,
+            servicePort,
+            MutableStateFlow(true),
+            elapsedRealtime = { 1_000L + testScheduler.currentTime },
+        )
+        runCurrent()
+        port.attachSurface(mockk<Surface>())
+        runCurrent()
+        val callback = checkNotNull(service.touchCallback)
+
+        callback.onCallback(10, 20, MotionEvent.ACTION_DOWN, 0)
+        callback.onCallback(11, 21, MotionEvent.ACTION_MOVE, 0)
+        callback.onCallback(12, 22, MotionEvent.ACTION_MOVE, 0)
+        assertTrue(port.markers.value.isEmpty())
+
+        advanceTimeBy(PreviewTouchMarker.EMIT_INTERVAL_MS)
+        runCurrent()
+        assertEquals(listOf(10, 11, 12), port.markers.value.map { it.x })
+
+        advanceTimeBy(PreviewTouchMarker.TTL_MS)
+        runCurrent()
+        assertTrue(port.markers.value.isEmpty())
     }
 }

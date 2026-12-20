@@ -33,6 +33,8 @@ struct EGLState {
     EGLSurface surface = EGL_NO_SURFACE;
     GLuint program = 0;
     GLuint textureId = 0;
+    GLint posLoc = -1;
+    GLint texLoc = -1;
 };
 
 static const char *VERTEX_SHADER = R"(
@@ -55,9 +57,14 @@ void main() {
 }
 )";
 
+static constexpr int kPreviewFrameIntervalMsLow = 33;
+static constexpr int kPreviewFrameIntervalMsHigh = 16;
+
 static jobject g_previewSurfaceObj = nullptr;
 static std::mutex g_previewMutex;
 static std::atomic<bool> g_hasPreview{false};
+// 默认 30fps；只有全屏预览才切到 60fps，降低小窗/PiP 下的渲染与合成开销
+static std::atomic<bool> g_previewHighFrameRate{false};
 
 static EGLState g_eglState;
 static std::thread g_renderThread;
@@ -151,8 +158,14 @@ static void EnsureGlObjects() {
     glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 
+    GLint sampler = glGetUniformLocation(program, "sTexture");
+    if (sampler >= 0) {
+        glUniform1i(sampler, 0);
+    }
     g_eglState.program = program;
     g_eglState.textureId = textureId;
+    g_eglState.posLoc = glGetAttribLocation(program, "vPosition");
+    g_eglState.texLoc = glGetAttribLocation(program, "vTexCoord");
 }
 
 /** EGLSurface 必须先于 ANativeWindow_release 销毁 */
@@ -210,7 +223,8 @@ static bool AttachWindow(ANativeWindow *window) {
     eglQuerySurface(g_eglState.display, surface, EGL_HEIGHT, &height);
     glViewport(0, 0, width, height);
 
-    eglMakeCurrent(g_eglState.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    // 渲染线程是 EGL 的唯一使用者，窗口在的时候保持 context current，
+    // 每帧渲染不再反复 eglMakeCurrent / ReleaseCurrent；DetachWindow 时再释放
     return true;
 }
 
@@ -231,19 +245,6 @@ static void DestroyEgl() {
     g_eglState = EGLState{};
 }
 
-static bool MakeSurfaceCurrent(const char *caller) {
-    if (eglMakeCurrent(g_eglState.display, g_eglState.surface, g_eglState.surface,
-                       g_eglState.context) == EGL_FALSE) {
-        LOGE("%s: eglMakeCurrent failed, error=0x%x", caller, eglGetError());
-        return false;
-    }
-    return true;
-}
-
-static void ReleaseCurrent() {
-    eglMakeCurrent(g_eglState.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-}
-
 static void RenderPreview(AHardwareBuffer *hb) {
     if (g_eglState.surface == EGL_NO_SURFACE || !g_eglState.program || !hb) {
         return;
@@ -253,17 +254,12 @@ static void RenderPreview(AHardwareBuffer *hb) {
         return;
     }
 
-    if (!MakeSurfaceCurrent("RenderPreview")) {
-        return;
-    }
-
     EGLClientBuffer clientBuffer = eglGetNativeClientBufferANDROID(hb);
     EGLint attrs[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
     EGLImageKHR image = eglCreateImageKHR(g_eglState.display, EGL_NO_CONTEXT,
                                           EGL_NATIVE_BUFFER_ANDROID, clientBuffer, attrs);
     if (image == EGL_NO_IMAGE_KHR) {
         LOGE("RenderPreview: eglCreateImageKHR failed");
-        ReleaseCurrent();
         return;
     }
 
@@ -274,30 +270,29 @@ static void RenderPreview(AHardwareBuffer *hb) {
     GLfloat vertices[] = {-1, 1, -1, -1, 1, 1, 1, -1};
     GLfloat texCoords[] = {0, 0, 0, 1, 1, 0, 1, 1};
 
-    GLint posLoc = glGetAttribLocation(g_eglState.program, "vPosition");
-    GLint texLoc = glGetAttribLocation(g_eglState.program, "vTexCoord");
-
-    glEnableVertexAttribArray(posLoc);
-    glVertexAttribPointer(posLoc, 2, GL_FLOAT, GL_FALSE, 0, vertices);
-    glEnableVertexAttribArray(texLoc);
-    glVertexAttribPointer(texLoc, 2, GL_FLOAT, GL_FALSE, 0, texCoords);
+    if (g_eglState.posLoc >= 0) {
+        glEnableVertexAttribArray(g_eglState.posLoc);
+        glVertexAttribPointer(g_eglState.posLoc, 2, GL_FLOAT, GL_FALSE, 0, vertices);
+    }
+    if (g_eglState.texLoc >= 0) {
+        glEnableVertexAttribArray(g_eglState.texLoc);
+        glVertexAttribPointer(g_eglState.texLoc, 2, GL_FLOAT, GL_FALSE, 0, texCoords);
+    }
 
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     eglSwapBuffers(g_eglState.display, g_eglState.surface);
 
     eglDestroyImageKHR(g_eglState.display, image);
-    ReleaseCurrent();
 }
 
 static void RenderBlank() {
-    if (g_eglState.surface == EGL_NO_SURFACE || !MakeSurfaceCurrent("RenderBlank")) {
+    if (g_eglState.surface == EGL_NO_SURFACE) {
         return;
     }
 
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     eglSwapBuffers(g_eglState.display, g_eglState.surface);
-    ReleaseCurrent();
 }
 
 static void RenderLoop() {
@@ -422,6 +417,10 @@ void SetPreviewSurface(JNIEnv *env, jobject jSurface) {
     g_renderCv.notify_all();
 }
 
+void SetPreviewHighFrameRate(bool enabled) {
+    g_previewHighFrameRate.store(enabled, std::memory_order_relaxed);
+}
+
 void ShutdownPreview(JNIEnv *env) {
     // 不走 SetPreviewSurface(nullptr)：它会让渲染线程先拆窗口，收摊那一帧黑屏就没处画了
     std::lock_guard<std::mutex> lock(g_previewMutex);
@@ -457,8 +456,11 @@ void DispatchPreview(const ImagePtr &image) {
 
     static auto lastDispatchTime = std::chrono::steady_clock::now();
     auto now = std::chrono::steady_clock::now();
-    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - lastDispatchTime).count() <
-        16) {
+    const auto interval = std::chrono::milliseconds(
+            g_previewHighFrameRate.load(std::memory_order_relaxed)
+                    ? kPreviewFrameIntervalMsHigh
+                    : kPreviewFrameIntervalMsLow);
+    if (now - lastDispatchTime < interval) {
         return;
     }
     lastDispatchTime = now;

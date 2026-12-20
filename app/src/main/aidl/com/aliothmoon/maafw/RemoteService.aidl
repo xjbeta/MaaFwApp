@@ -65,6 +65,9 @@ interface RemoteService {
 
     oneway void setTouchCallback(ITouchEventCallback callback) = 21;
 
+    /** 全屏预览切 60fps；默认 / 小窗 / PiP 走 30fps，只降预览送帧频率不影响采集 */
+    oneway void setPreviewHighFrameRate(boolean enabled) = 22;
+
     // ── 预览上的手动操作 ──
 
     /**

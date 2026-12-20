@@ -39,7 +39,9 @@ data class PreviewTouchMarker(
         /** 双指时每根手指的轨迹长度与单指持平 */
         const val MAX_ACTIVE_MARKERS = 16
         const val TTL_MS = 600L
-        const val CLEANUP_INTERVAL_MS = 100L
+
+        /** 触点变化先攒着按 30fps 合并，避免一次滑动把预览层刷几十次 */
+        const val EMIT_INTERVAL_MS = 33L
     }
 }
 
@@ -56,6 +58,9 @@ interface PreviewPort {
 
     fun attachSurface(surface: Surface)
     fun detachSurface()
+
+    /** 全屏预览才需要 60fps；小窗 / PiP 保持 30fps，降低预览渲染与合成开销 */
+    fun setPreviewHighFrameRate(enabled: Boolean)
 
     /**
      * 用户在预览上的手动操作，坐标已换算到虚拟屏坐标系
@@ -84,6 +89,7 @@ class RemotePreviewPort(
     private val scope: CoroutineScope,
     private val servicePort: PrivilegedServicePort,
     private val touchPreviewEnabled: StateFlow<Boolean>,
+    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
 ) : PreviewPort {
 
     private val current = AtomicReference<Surface?>(null)
@@ -95,7 +101,15 @@ class RemotePreviewPort(
     override val surfaceEpoch: StateFlow<Int> = _surfaceEpoch.asStateFlow()
 
     private val markerId = AtomicLong(0L)
-    private var cleanupJob: Job? = null
+    private val markerLock = Any()
+    private val pendingMarkers = ArrayDeque<PreviewTouchMarker>()
+    private var activeMarkers: List<PreviewTouchMarker> = emptyList()
+    private var emitJob: Job? = null
+    private var expiryJob: Job? = null
+    private var markerGeneration = 0L
+
+    @Volatile
+    private var highFrameRate = false
 
     private val _markers = MutableStateFlow<List<PreviewTouchMarker>>(emptyList())
     override val markers: StateFlow<List<PreviewTouchMarker>> = _markers.asStateFlow()
@@ -115,7 +129,7 @@ class RemotePreviewPort(
                     y = y,
                     action = action,
                     contact = contact,
-                    createdAtMs = SystemClock.elapsedRealtime(),
+                    createdAtMs = elapsedRealtime(),
                 ),
             )
         }
@@ -126,6 +140,7 @@ class RemotePreviewPort(
             servicePort.serviceState.collect { state ->
                 if (state == PrivilegedServiceState.Connected) {
                     push(current.get())
+                    pushHighFrameRate()
                 }
             }
         }
@@ -153,6 +168,20 @@ class RemotePreviewPort(
         }
         push(null)
         clearMarkers()
+    }
+
+    override fun setPreviewHighFrameRate(enabled: Boolean) {
+        if (highFrameRate == enabled) return
+        highFrameRate = enabled
+        val service = servicePort.serviceOrNull() ?: return
+        runCatching { service.setPreviewHighFrameRate(enabled) }
+            .onFailure { Timber.w(it, "setPreviewHighFrameRate failed") }
+    }
+
+    private fun pushHighFrameRate() {
+        val service = servicePort.serviceOrNull() ?: return
+        runCatching { service.setPreviewHighFrameRate(highFrameRate) }
+            .onFailure { Timber.w(it, "setPreviewHighFrameRate failed") }
     }
 
     override fun touchDown(x: Int, y: Int, contact: Int) = withService { it.touchDown(x, y, contact) }
@@ -198,29 +227,75 @@ class RemotePreviewPort(
         if (surface != null && touchPreviewEnabled.value) touchCallback else null
 
     private fun clearMarkers() {
-        cleanupJob?.cancel()
-        cleanupJob = null
-        _markers.value = emptyList()
-    }
-
-    /** 只留最近 [PreviewTouchMarker.MAX_ACTIVE_MARKERS] 个：滑动会连发几十个触点 */
-    private fun appendMarker(marker: PreviewTouchMarker) {
-        _markers.update { current ->
-            val start = (current.size - PreviewTouchMarker.MAX_ACTIVE_MARKERS + 1).coerceAtLeast(0)
-            current.subList(start, current.size) + marker
+        synchronized(markerLock) {
+            markerGeneration++
+            emitJob?.cancel()
+            emitJob = null
+            expiryJob?.cancel()
+            expiryJob = null
+            pendingMarkers.clear()
+            activeMarkers = emptyList()
+            if (_markers.value.isNotEmpty()) _markers.value = emptyList()
         }
-        ensureCleanupJob()
     }
 
-    /** 过期标记靠这个循环清；清空即退出，不常驻 */
-    private fun ensureCleanupJob() {
-        if (cleanupJob?.isActive == true) return
-        cleanupJob = scope.launch {
-            while (true) {
-                delay(PreviewTouchMarker.CLEANUP_INTERVAL_MS)
-                val cutoff = SystemClock.elapsedRealtime() - PreviewTouchMarker.TTL_MS
-                _markers.update { list -> list.filter { it.createdAtMs > cutoff } }
-                if (_markers.value.isEmpty()) break
+    /** 等 33ms 合并一次滑动里的多个触点，只留最近 [PreviewTouchMarker.MAX_ACTIVE_MARKERS] 个 */
+    private fun appendMarker(marker: PreviewTouchMarker) {
+        synchronized(markerLock) {
+            pendingMarkers.addLast(marker)
+            while (pendingMarkers.size > PreviewTouchMarker.MAX_ACTIVE_MARKERS) {
+                pendingMarkers.removeFirst()
+            }
+            if (emitJob?.isActive != true) {
+                val generation = markerGeneration
+                emitJob = scope.launch { flushMarkers(generation) }
+            }
+        }
+    }
+
+    private suspend fun flushMarkers(generation: Long) {
+        delay(PreviewTouchMarker.EMIT_INTERVAL_MS)
+        synchronized(markerLock) {
+            if (generation != markerGeneration) return
+            val now = elapsedRealtime()
+            if (pendingMarkers.isNotEmpty()) {
+                val merged = activeMarkers + pendingMarkers
+                pendingMarkers.clear()
+                activeMarkers = merged.takeLast(PreviewTouchMarker.MAX_ACTIVE_MARKERS)
+            }
+            activeMarkers = activeMarkers.filter { it.createdAtMs > now - PreviewTouchMarker.TTL_MS }
+            emitJob = null
+            if (activeMarkers.isEmpty()) {
+                expiryJob?.cancel()
+                expiryJob = null
+            } else if (expiryJob?.isActive != true) {
+                expiryJob = scope.launch { expireMarkers(generation) }
+            }
+            if (_markers.value != activeMarkers) _markers.value = activeMarkers
+        }
+    }
+
+    /** 等到最早一条过期再清，别再每 100ms 空转一轮；有新触点进来时它会并入下一次 flush */
+    private suspend fun expireMarkers(generation: Long) {
+        while (true) {
+            val waitMs: Long
+            synchronized(markerLock) {
+                if (generation != markerGeneration) return
+                val oldest = activeMarkers.minOfOrNull { it.createdAtMs }
+                if (oldest == null) {
+                    expiryJob = null
+                    return
+                }
+                waitMs = (oldest + PreviewTouchMarker.TTL_MS - elapsedRealtime()).coerceAtLeast(1L)
+            }
+            delay(waitMs)
+            synchronized(markerLock) {
+                if (generation != markerGeneration) return
+                val now = elapsedRealtime()
+                activeMarkers = activeMarkers.filter { it.createdAtMs > now - PreviewTouchMarker.TTL_MS }
+                if (activeMarkers.isEmpty()) expiryJob = null
+                if (_markers.value != activeMarkers) _markers.value = activeMarkers
+                if (activeMarkers.isEmpty()) return
             }
         }
     }

@@ -14,8 +14,15 @@ class RecordingPreviewPort : PreviewPort {
     var detachCount: Int = 0
         private set
 
+    var highFrameRate: Boolean? = null
+        private set
+
     override fun attachSurface(surface: Surface) {
         attachCount++
+    }
+
+    override fun setPreviewHighFrameRate(enabled: Boolean) {
+        highFrameRate = enabled
     }
 
     override fun detachSurface() {

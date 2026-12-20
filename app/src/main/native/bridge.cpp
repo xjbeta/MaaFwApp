@@ -19,6 +19,12 @@ static void nativeSetPreviewSurface(JNIEnv *env, jclass clazz, jobject jSurface)
     SetPreviewSurface(env, jSurface);
 }
 
+static void nativeSetPreviewHighFrameRate(JNIEnv *env, jclass clazz, jboolean enabled) {
+    (void) env;
+    (void) clazz;
+    SetPreviewHighFrameRate(enabled == JNI_TRUE);
+}
+
 static void nativeShutdownPreview(JNIEnv *env, jclass clazz) {
     (void) clazz;
     ShutdownPreview(env);
@@ -63,6 +69,7 @@ static JNINativeMethod gMethods[] = {
         {"setupNativeCapturer",   "(II)Landroid/view/Surface;",  reinterpret_cast<void *>(nativeSetupNativeCapturer)},
         {"releaseNativeCapturer", "()V",                         reinterpret_cast<void *>(nativeReleaseNativeCapturer)},
         {"setPreviewSurface",     "(Ljava/lang/Object;)V",       reinterpret_cast<void *>(nativeSetPreviewSurface)},
+        {"setPreviewHighFrameRate", "(Z)V",                       reinterpret_cast<void *>(nativeSetPreviewHighFrameRate)},
         {"shutdownPreview",       "()V",                         reinterpret_cast<void *>(nativeShutdownPreview)},
         {"getFrameBufferBitmap",  "()Landroid/graphics/Bitmap;", reinterpret_cast<void *>(nativeGetFrameBufferBitmap)},
         {"getFrameCount",         "()J",                         reinterpret_cast<void *>(nativeGetFrameCount)},

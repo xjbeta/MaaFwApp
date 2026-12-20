@@ -123,6 +123,7 @@ open class FakePrivilegedService : RemoteService {
     override fun clearForcedDisplaySize(): Boolean = true
     override fun setMonitorSurface(surface: Surface?) = Unit
     override fun setTouchCallback(callback: ITouchEventCallback?) = Unit
+    override fun setPreviewHighFrameRate(enabled: Boolean) = Unit
     override fun touchDown(x: Int, y: Int, contact: Int) = Unit
     override fun touchMove(x: Int, y: Int, contact: Int) = Unit
     override fun touchUp(x: Int, y: Int, contact: Int) = Unit

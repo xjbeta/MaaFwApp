@@ -414,6 +414,10 @@ class RemoteServiceImpl : RemoteService.Stub() {
         InputControlUtils.setTouchCallback(callback)
     }
 
+    override fun setPreviewHighFrameRate(enabled: Boolean) {
+        if (NativeBridgeLib.LOADED) NativeBridgeLib.setPreviewHighFrameRate(enabled)
+    }
+
     override fun setTextInputSink(sink: ITextInputSink?) {
         TextInputDispatcher.sink = sink
     }

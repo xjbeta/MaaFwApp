@@ -119,30 +119,58 @@ internal fun rememberMovablePreview(
             ) {
                 // 小窗内不画触摸轨迹：画面已缩到巴掌大，轨迹只会糊住画面（对齐 MaaMeow）
                 if (!LocalIsInPip.current) {
-                    MaaTouchOverlay(
-                        markers = currentMarkers(),
+                    PreviewTouchOverlay(
+                        markers = { currentMarkers() },
                         resolution = currentResolution,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }
-                currentFps()?.let { value ->
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.TopStart,
-                    ) {
-                        Text(
-                            text = "${value.roundToInt()} FPS",
-                            color = Color.White.copy(alpha = 0.85f),
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier
-                                .padding(6.dp)
-                                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
-                                .padding(horizontal = 5.dp, vertical = 2.dp),
-                        )
-                    }
-                }
+                PreviewFpsOverlay(
+                    fps = { currentFps() },
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
+    }
+}
+
+/** 触点层独立读取 markers：触点变化只重组这一层，不带着预览 Surface 内容一起重组 */
+@Composable
+private fun PreviewTouchOverlay(
+    markers: () -> List<PreviewTouchMarker>,
+    resolution: DisplayResolution,
+    modifier: Modifier = Modifier,
+) {
+    val value = markers()
+    if (value.isNotEmpty()) {
+        MaaTouchOverlay(
+            markers = value,
+            resolution = resolution,
+            modifier = modifier,
+        )
+    }
+}
+
+/** FPS 文本独立读取状态：数字刷新不触发整个预览内容重组 */
+@Composable
+private fun PreviewFpsOverlay(
+    fps: () -> Float?,
+    modifier: Modifier = Modifier,
+) {
+    val value = fps() ?: return
+    Box(
+        modifier = modifier,
+        contentAlignment = Alignment.TopStart,
+    ) {
+        Text(
+            text = "${value.roundToInt()} FPS",
+            color = Color.White.copy(alpha = 0.85f),
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier
+                .padding(6.dp)
+                .background(Color.Black.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
+                .padding(horizontal = 5.dp, vertical = 2.dp),
+        )
     }
 }
 
